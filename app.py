@@ -7,7 +7,8 @@ Local : ASKJACK_DEBUG=true dans .env -> panneau debug dans la sidebar
 import os
 import sys
 import time
-from datetime import datetime
+import uuid
+from datetime import datetime, timezone
 from pathlib import Path
 
 import pandas as pd
@@ -30,7 +31,7 @@ try:
 except Exception:                                  # pas de secrets.toml en local : normal
     pass
 
-from src import rag  # noqa: E402  (après la mise en place de l'environnement)
+from src import rag, journal  # noqa: E402  (après la mise en place de l'environnement)
 
 
 # ------------------------------------------------------------------ ressources (chargées une fois)
@@ -64,6 +65,9 @@ ss = st.session_state
 ss.setdefault("history", [])                       # [{"question", "res"}]
 ss.setdefault("log", [])                           # 1 ligne de métriques par question
 ss.setdefault("n_questions", 0)
+ss.setdefault("session_id", uuid.uuid4())          # anonyme : regroupe les questions d'une visite (journal Neon)
+ss.setdefault("started_at", datetime.now(timezone.utc))
+ss.setdefault("src", st.query_params.get("src"))   # origine : lien taggé ?src=cv / linkedin / cand-xxx…
 ss.setdefault("pending", None)                     # question exemple cliquée
 ss.setdefault("draft", None)                       # exemple « ... » à compléter avant envoi
 ss.setdefault("scroll", False)                     # repositionner la vue sur la dernière réponse
@@ -87,7 +91,8 @@ with st.sidebar:
         st.caption(f"Routeur : {DEFAULT_MODEL}")
 
         if st.button("🗑️ Nouvelle conversation"):
-            ss.history, ss.n_questions = [], 0
+            ss.history, ss.n_questions, ss.session_id = [], 0, uuid.uuid4()
+            ss.started_at = datetime.now(timezone.utc)
             st.rerun()
 
         if ss.log:
@@ -106,7 +111,8 @@ with st.sidebar:                                   # après le panneau debug -> 
         f"Modèle : {ss.model if DEBUG_ALLOWED else DEFAULT_MODEL}  \n"
         f"top_k : {ss.top_k if DEBUG_ALLOWED else CFG['retrieval']['top_k']}  \n"
         f"max_tokens : {CFG['models']['max_tokens']}  \n"
-        f"Corpus : {N_FILES} fichiers · {N_CHUNKS} chunks"
+        f"Corpus : {N_FILES} fichiers · {N_CHUNKS} chunks \n\n"
+        f"[Jacob's Portfolio on GitHub](https://github.com/jackobess)"
     )
 
 # ------------------------------------------------------------------ en-tête
@@ -138,27 +144,57 @@ def source_label(s: dict) -> str:
     return f"{proj} · {s['label']} · {Path(s['source_path']).name}"
 
 
+MSG_LABELS = {"system": "Système", "human": "Utilisateur"}
+
+
+def show_messages(messages: list):
+    for msg in messages:
+        st.write(f"**{MSG_LABELS.get(msg.type, msg.type)}** · {len(msg.content)} car.")
+        st.code(msg.content, language=None, wrap_lines=True)
+
+
 def show_debug(res: dict):
+    m = res.get("metrics") or {}
     with st.expander("🛠️ Debug"):
-        st.write(f"**Type de réponse :** {res.get('response_type')} · **mode :** {res['mode']}")
-        if res.get("intent"):
-            st.write("**Intent :**", {k: v for k, v in res["intent"].items() if k != "usage"})
-        st.write("**Filtres :**", res.get("filters"))
-        if res.get("forced_skipped"):
-            st.write("**Forcés écartés (taille) :**", res["forced_skipped"])
-        st.write("**Métriques :**")
-        st.dataframe(pd.DataFrame([res["metrics"]]), hide_index=True)
-        if res["sources"]:
-            st.write("**Chunks :**")
-            st.dataframe(pd.DataFrame(res["sources"])[["rank", "origin", "distance", "doc_type",
-                                                       "project_id", "chunk_id"]],
-                         hide_index=True)
-        if res.get("thinking"):
-            st.write("**Raisonnement du modèle :**")
-            st.code(res["thinking"], language=None)
-        for msg in res["messages"]:
-            st.write(f"**Prompt — {msg.type}**")
-            st.code(msg.content, language=None)
+        t_sum, t_router, t_prompt = st.tabs(["Résumé", "Routeur (get_intent)", "Prompt final"])
+
+        with t_sum:
+            st.write(f"**Type de réponse :** {res.get('response_type')} · **mode :** {res['mode']}")
+            st.write("**Filtres :**", res.get("filters"))
+            if res.get("forced_skipped"):
+                st.write("**Forcés écartés (taille) :**", res["forced_skipped"])
+            st.write("**Métriques :**")
+            st.dataframe(pd.DataFrame([m]), hide_index=True)
+            if res["sources"]:
+                st.write("**Chunks :**")
+                st.caption(f"Ligne SOURCES brute : {res.get('sources_line')!r} → rangs cités : "
+                           f"{res.get('sources_cited')}")
+                st.dataframe(pd.DataFrame(res["sources"])[["rank", "cited", "origin", "distance", "doc_type",
+                                                           "project_id", "chunk_id"]],
+                             hide_index=True)
+
+        with t_router:
+            router = res.get("router")
+            if not router:
+                st.caption("Routeur non appelé (filtres explicites ou use_router: false).")
+            else:
+                st.caption(f"{m.get('router_s')} s · {m.get('router_in')} tokens in / {m.get('router_out')} out")
+                show_messages(router["messages"])
+                st.write("**Réponse brute**")
+                st.code(router["raw"] or "— aucune (appel en échec)", language="json", wrap_lines=True)
+                st.write("**Intent retenu** (après nettoyage)")
+                st.json({k: v for k, v in (res.get("intent") or {}).items() if k != "usage"})
+
+        with t_prompt:
+            if not res["messages"]:
+                st.caption("Pas de génération : réponse toute faite.")
+            else:
+                st.caption(f"{m.get('model')} · {m.get('gen_s')} s · {m.get('gen_in')} tokens in / "
+                           f"{m.get('gen_out')} out · finish_reason : {m.get('finish_reason')}")
+                show_messages(res["messages"])
+            if res.get("thinking"):
+                st.write("**Raisonnement du modèle**")
+                st.code(res["thinking"], language=None, wrap_lines=True)
 
 
 def show_exchange(question: str, res: dict):
@@ -167,9 +203,14 @@ def show_exchange(question: str, res: dict):
     with st.chat_message("assistant"):
         st.markdown(res["answer"])
         if res.get("response_type") == "rag" and res["sources"]:
-            with st.expander("📚 Sources"):
-                for lbl in dict.fromkeys(source_label(s) for s in res["sources"]):
-                    st.write("-", lbl)
+            cited = res.get("sources_cited")                # None = ligne SOURCES absente -> tout le contexte
+            shown = res["sources"] if cited is None else [s for s in res["sources"] if s.get("cited")]
+            if shown:                                       # [] = le modèle n'a utilisé aucune source
+                with st.expander("📚 Sources"):
+                    if cited is None:
+                        st.caption("Sources du contexte (non filtrées)")
+                    for lbl in dict.fromkeys(source_label(s) for s in shown):
+                        st.write("-", lbl)
         if DEBUG:
             show_debug(res)
 
@@ -214,8 +255,20 @@ typed = st.chat_input("Votre question…" if MODE == "recrut" else "Ta question 
 if limit_reached:
     st.info(f"Limite de {MAX_Q} questions atteinte pour cette session. Merci de votre visite !")
 
+via_example = not typed and ss.pending is not None   # bouton exemple (envoyé tel quel ou complété)
 question = typed or ss.pending
 ss.pending = None
+
+
+def client_session() -> dict:
+    """Infos de la visite pour le journal, relues à chaque question (st.context peut être vide au 1er run)."""
+    try:
+        ctx = st.context
+        return journal.client_info(ctx.headers, getattr(ctx, "ip_address", None), getattr(ctx, "locale", None),
+                                   getattr(ctx, "timezone", None), ss.src, ss.started_at)
+    except Exception:
+        return {"started_at": ss.started_at, "src": ss.src}
+
 
 if question and not limit_reached:
     ss.n_questions += 1
@@ -235,5 +288,8 @@ if question and not limit_reached:
     ss.log.append({"horodatage": datetime.now().strftime("%Y-%m-%d %H:%M:%S"), "mode": MODE,
                    "question": question, "response_type": res.get("response_type"),
                    "intent": (res.get("intent") or {}).get("intent"), **res["metrics"]})
+    if journal.enabled():                            # Neon, si DATABASE_URL défini
+        journal.log_question(ss.session_id, DEBUG_ALLOWED, MODE, question, res, session=client_session(),
+                             question_no=ss.n_questions, via_example=via_example)
     ss.scroll = True
     st.rerun()

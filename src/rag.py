@@ -12,6 +12,7 @@ import os
 import random
 import re
 import time
+import unicodedata
 from fnmatch import fnmatch
 from pathlib import Path
 
@@ -26,6 +27,9 @@ INTENTS = ("question", "annonce")        # intents à traitement codé (pipeline
 FALLBACK_RESPONSE = "Sorry? I beg your pardon?"   # intent inconnu sans "default" dans fixed_responses.yaml
 FALLBACK_EMPTY = "⚠️ Le modèle n'a renvoyé aucune réponse (raison : {finish_reason}). Merci de réessayer."
 FALLBACK_TRUNCATED = "⚠️ Réponse tronquée : la limite de longueur (max_tokens) a été atteinte."
+# ligne finale demandée au modèle (prompts.yaml) : "SOURCES: JB_CV.pdf | oc_projects_recap.xlsx" ou "SOURCES: aucune"
+# (noms de fichiers, pas des numéros : collision avec les n° de projets P1..P13) ; tolère **, >, `...
+SOURCES_RE = re.compile(r"^[\s*_>`-]*SOURCES?\s*[:：]\s*(.*?)[\s*_`]*$", re.I | re.M)
 
 
 # ================================================================ config
@@ -234,13 +238,15 @@ def get_intent(question: str, cfg: dict, vs: FAISS, llm: ChatMistralAI) -> dict:
         doc_types="\n".join(f"- {t} : {d}" for t, d in doc_cat.items()),
         projects="\n".join(f"- {p} : {t}" for p, t in proj_cat.items()),
     )
+    messages = [SystemMessage(content=system), HumanMessage(content=question)]
     default = {"intent": "question", "doc_types": "not-sure", "project_ids": [], "skills": []}
+    raw_text = None                                     # réponse brute du routeur (debug)
     try:
-        resp = llm.invoke([SystemMessage(content=system), HumanMessage(content=question)],
-                          temperature=0, max_tokens=300, response_format={"type": "json_object"})
-        raw = json.loads(re.search(r"\{.*\}", split_content(resp.content)[0], re.S).group(0))
+        resp = llm.invoke(messages, temperature=0, max_tokens=300, response_format={"type": "json_object"})
+        raw_text = split_content(resp.content)[0]
+        raw = json.loads(re.search(r"\{.*\}", raw_text, re.S).group(0))
     except Exception as e:                              # routeur en panne -> pas de filtre
-        return {**default, "error": repr(e)}
+        return {**default, "error": repr(e), "messages": messages, "raw": raw_text}
 
     intent = str(raw.get("intent") or "").strip().lower()    # gardé tel quel : les intents hors INTENTS -> fixed_responses
     dts = raw.get("doc_types")
@@ -249,7 +255,8 @@ def get_intent(question: str, cfg: dict, vs: FAISS, llm: ChatMistralAI) -> dict:
     skills = [str(s).strip() for s in raw.get("skills") or [] if str(s).strip()]
     return {"intent": intent, "doc_types": dts or "not-sure", "project_ids": pids,
             "skills": skills if intent == "annonce" else [],
-            "usage": getattr(resp, "usage_metadata", None)}
+            "usage": getattr(resp, "usage_metadata", None),
+            "messages": messages, "raw": raw_text}      # retirés par ask() -> res["router"]
 
 
 def intent_to_filters(intent: dict) -> dict | None:
@@ -269,6 +276,29 @@ def format_context(hits) -> str:
         proj = f"P{m['project_id']}" if m.get("project_id") is not None else "Général"
         blocks.append(f"[Source {i}] {proj} · {m['label']} · {Path(m['source_path']).name}\n{doc.page_content}")
     return "\n\n---\n\n".join(blocks)
+
+
+def _norm(s: str) -> str:
+    """Minuscules, sans accents ni ponctuation -> comparaison tolérante des noms de fichiers."""
+    s = unicodedata.normalize("NFKD", s).encode("ascii", "ignore").decode()
+    return re.sub(r"[^a-z0-9]", "", s.lower())
+
+
+def extract_cited(answer: str, hits) -> tuple[str, list[int] | None, str | None]:
+    """Retire la ligne « SOURCES: … » de la réponse -> (réponse nettoyée, rangs 1-based cités, ligne brute).
+    Un fichier cité -> tous ses chunks du contexte sont marqués cités.
+    None si la ligne est absente ou illisible (consigne ignorée, réponse tronquée) -> l'app montre tout le contexte."""
+    found = list(SOURCES_RE.finditer(answer))
+    if not found:
+        return answer, None, None
+    last = found[-1]                                    # la vraie ligne est la dernière
+    line = last.group(1)
+    norm_line = _norm(line)
+    cited = [i for i, (doc, *_) in enumerate(hits, 1)
+             if (stem := _norm(Path(doc.metadata["source_path"]).stem)) and stem in norm_line]
+    if not cited and not re.search(r"aucun|none", line, re.I):
+        cited = None                                    # rien de reconnu (ex. des numéros) -> pas de filtrage
+    return (answer[:last.start()] + answer[last.end():]).strip(), cited, line
 
 
 def build_messages(cfg: dict, question: str, hits, mode: str) -> list:
@@ -322,10 +352,11 @@ def ask(question: str, cfg: dict, vs: FAISS, llm: ChatMistralAI, mode: str | Non
     router_llm = router_llm or llm
     m = {"model": getattr(llm, "model", None), "top_k": k}    # métriques
 
-    intent = None
+    intent, router = None, None
     if filters is None and use_router:
         t0 = time.perf_counter()
         intent = get_intent(question, cfg, vs, router_llm)
+        router = {"messages": intent.pop("messages", []), "raw": intent.pop("raw", None)}   # debug
         m["router_s"] = time.perf_counter() - t0
         m["router_in"] = _tok(intent.get("usage"), "input_tokens")
         m["router_out"] = _tok(intent.get("usage"), "output_tokens")
@@ -339,7 +370,7 @@ def ask(question: str, cfg: dict, vs: FAISS, llm: ChatMistralAI, mode: str | Non
         for key, v in list(m.items()):
             if key.endswith("_s"):
                 m[key] = round(v, 3)
-        return {"mode": mode, "intent": intent, "metrics": m, **kw}
+        return {"mode": mode, "intent": intent, "router": router, "metrics": m, **kw}
 
     # réponse toute faite : 1) entrée pour l'intent  2) intent sans traitement codé -> default -> fallback
     if intent:
@@ -381,6 +412,9 @@ def ask(question: str, cfg: dict, vs: FAISS, llm: ChatMistralAI, mode: str | Non
     m["gen_in"], m["gen_out"] = _tok(usage, "input_tokens"), _tok(usage, "output_tokens")
     finish = (getattr(resp, "response_metadata", None) or {}).get("finish_reason") or "inconnue"
     m["finish_reason"] = finish                          # stop = fini normalement, length = coupé par max_tokens
+    answer, cited, sources_line = extract_cited(answer, hits)   # sources réellement utilisées (déclarées par le modèle)
+    m["n_cited"] = (len({hits[i - 1][0].metadata["source_path"] for i in cited})   # nb de FICHIERS cités
+                    if cited is not None else None)
 
     # réponse vide (ex. modèle « thinking » qui épuise max_tokens en raisonnant) ou tronquée -> on l'explique
     if not answer.strip():
@@ -398,8 +432,10 @@ def ask(question: str, cfg: dict, vs: FAISS, llm: ChatMistralAI, mode: str | Non
         response_type="rag",
         filters=filters,
         forced_skipped=forced_skipped,                      # sources forcées écartées (force_max_chars)
-        sources=[{"rank": i, "distance": round(float(sc), 3), "origin": o, **d.metadata,
-                  "text": d.page_content} for i, (d, sc, o) in enumerate(hits, 1)],
+        sources=[{"rank": i, "cited": cited is not None and i in cited, "distance": round(float(sc), 3),
+                  "origin": o, **d.metadata, "text": d.page_content} for i, (d, sc, o) in enumerate(hits, 1)],
+        sources_cited=cited,                                # rangs cités, [] = aucune, None = ligne absente/illisible
+        sources_line=sources_line,                          # ligne SOURCES brute (debug)
         messages=messages,                                  # prompt final envoyé
         usage=usage,                                        # tokens in/out (génération)
     )

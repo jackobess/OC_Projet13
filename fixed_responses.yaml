@@ -29,6 +29,15 @@ about_askjack:
     C'est moi, AskJack ! Je fouille tes documents (CV, fiches, prezs, README) pour répondre sur ton parcours,
     et je peux analyser une annonce : colle-la-moi et je te prépare une réponse.
 
+merci:
+  recrut:
+    - "Il n'y a pas de quoi !"
+    - "Avec plaisir !"
+    - "Je vous en prie !"
+    - "De rien, vraiment !"
+  candidat: >-
+    Pas de quoi, {nickname} ! Je suis là pour ça. 
+
 default: "Désolé, je n'ai pas bien compris. Pouvez-vous reformuler votre question sur le profil de {first_name} ?"
 
 

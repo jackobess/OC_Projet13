@@ -12,18 +12,18 @@ sources:
     doc_type: cv
     label: "CV"
     description: "CV : parcours professionnel complet (20 ans d'IT santé), expériences, formation, compétences générales"
-    forcecontext: if_filter_or_not_sure
+    forcecontext: true #if_filter_or_not_sure
 
   - glob: "data/fiches-projets/*.docx"
     doc_type: fiche
-    label: "Fiche projet (avec retour évaluateur)"
-    description: "Fiche par projet OC : mission, réalisation, stack, compétences acquises, livrables, retour de l'évaluateur"
+    label: "Fiche projet"
+    description: "Fiche par projet OC : mission, réalisation, stack, compétences acquises, livrables, date de validation"
 
   - glob: "data/fiches-projets/oc_projects_recap.xlsx"
     doc_type: projects_list
     label: "Récapitulatif des projets"
-    description: "Tableau récapitulatif des 13 projets OC : réalisations, livrables, date de validation"
-    forcecontext: if_filter_or_not_sure
+    description: "Tableau récapitulatif des 13 projets OC : réalisations, livrables, status et date de validation"
+    forcecontext: true #if_filter_or_not_sure
 
   - glob: "data/les-prezs/*.pdf"
     doc_type: prez
@@ -51,3 +51,9 @@ sources:
     doc_type: project_doc
     label: "Doc projet"
     description: "Documentation technique complémentaire d'un projet"
+
+  - glob: "data/evals-et-liens-livrables/*.md"
+    doc_type: eval_liens
+    label: "Evaluations de projet et les Liens vers les livrables"
+    description: "Fiches d'évaluation pour chaque projet ainsi que les liens vers livrables, dépôts et démonstrations de chaque projet"
+    no_split: true
