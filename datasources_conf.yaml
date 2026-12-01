@@ -11,7 +11,7 @@ sources:
   - glob: "data/cv-perso/*.pdf"
     doc_type: cv
     label: "CV"
-    description: "CV : parcours professionnel complet (20 ans d'IT santé), expériences, formation, compétences générales"
+    description: "CV : parcours professionnel complet, expériences, formation, compétences générales"
     forcecontext: true #if_filter_or_not_sure
 
   - glob: "data/fiches-projets/*.docx"
